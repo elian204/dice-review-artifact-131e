@@ -1,0 +1,665 @@
+"""
+Core Window-Based Conformance Checking Algorithm
+
+This module contains the main algorithm for window-based conformance checking
+and related utility functions.
+"""
+
+import pandas as pd
+import numpy as np
+import warnings
+from typing import List, Dict, Tuple, Any, Union, Optional
+from collections import defaultdict
+
+# Import from other clean modules
+from conformance_checking import horizon_based_conformance_with_backtrack, ConformanceMemo
+from data_processing import (
+    load_and_preprocess_log,
+    train_test_log_split_simplified,
+    get_dataset_statistics,
+    get_case_lengths
+)
+from model_utils import (
+    prepare_model,
+    add_transition_mappings_to_model,
+    select_cost_function
+)
+
+
+def group_similar_traces(df: pd.DataFrame) -> Tuple[Dict, Dict]:
+    """
+    Group similar traces together and create lookup dictionaries.
+
+    Args:
+        df: DataFrame with 'case:concept:name' and 'concept:name' columns
+
+    Returns:
+        Tuple of (trace_dict, lookup_dict)
+    """
+    # Group by case:concept:name and aggregate activities into a tuple
+    grouped_traces = df.groupby('case:concept:name')['concept:name'].apply(tuple)
+
+    # Create a dictionary to store the groups of similar traces
+    trace_dict = defaultdict(list)
+
+    # Populate the dictionary
+    for case_id, trace in grouped_traces.items():
+        trace_dict[trace].append(case_id)
+
+    # Create a lookup dictionary to find similar traces
+    lookup_dict = {}
+    for trace, case_ids in trace_dict.items():
+        for case_id in case_ids:
+            lookup_dict[case_id] = [cid for cid in case_ids if cid != case_id]
+
+    return trace_dict, lookup_dict
+
+
+def create_window_summary(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Creates a summary dataset comparing costs and times between windowed and optimal markings,
+    with all numerical values rounded to 2 decimal places. Window size is automatically detected
+    from the input DataFrame's column names.
+
+    If optimal markings (window_None_markings) are not present, the function will return only
+    the window markings data without comparison metrics.
+
+    Args:
+        df (pd.DataFrame): Input DataFrame containing case_id, window markings, and optionally optimal markings data
+
+    Returns:
+        pd.DataFrame: Summary DataFrame containing:
+            - case_id
+            - window_cost: Cost for detected window size (rounded to 2 decimals)
+            - window_time: Time for detected window size (if available, rounded to 2 decimals)
+            - optimal_cost: Cost for optimal solution (if available, rounded to 2 decimals)
+            - optimal_time: Time for optimal solution (if available, rounded to 2 decimals)
+            - cost_increase_percentage: Percentage increase of window cost compared to optimal cost
+              (if optimal cost is available, rounded to 2 decimals)
+            - alignment_length: Number of events in the alignment (computed per case)
+    """
+    import re
+    # Detect window size from column names
+    window_cols = [col for col in df.columns if 'window_' in col and 'None' not in col]
+    if not window_cols:
+        raise ValueError("No window columns found in DataFrame")
+
+    # Extract window size using regex
+    window_size = None
+    for col in window_cols:
+        match = re.search(r'window_(\d+)_', col)
+        if match:
+            window_size = match.group(1)
+            break
+
+    if not window_size:
+        raise ValueError("Could not detect window size from column names")
+
+    # Define column names based on detected window size
+    window_cost_col = f'window_{window_size}_markings_1_cost'
+    window_time_col = f'window_{window_size}_markings_1_time'
+    optimal_cost_col = 'window_None_markings_1_cost'
+    optimal_time_col = 'window_None_markings_1_time'
+
+    # Check if window cost column is available (mandatory)
+    if window_cost_col not in df.columns:
+        raise ValueError(f"Missing required window cost column: {window_cost_col}")
+
+    # Check which optional columns are available
+    has_window_time = window_time_col in df.columns
+    has_optimal_cost = optimal_cost_col in df.columns
+    has_optimal_time = optimal_time_col in df.columns
+
+    # Create aggregation dictionary with available columns
+    agg_dict = {window_cost_col: 'first'}
+
+    if has_window_time:
+        agg_dict[window_time_col] = 'first'
+
+    if has_optimal_cost:
+        agg_dict[optimal_cost_col] = 'first'
+
+    if has_optimal_time:
+        agg_dict[optimal_time_col] = 'first'
+
+    # Create summary DataFrame: take the first occurrence per case_id
+    summary = df.groupby('case_id').agg(agg_dict).reset_index()
+
+    # Define column mappings based on available columns
+    column_mappings = {
+        window_cost_col: f'window_{window_size}_cost',
+    }
+
+    if has_window_time:
+        column_mappings[window_time_col] = f'window_{window_size}_time'
+
+    if has_optimal_cost:
+        column_mappings[optimal_cost_col] = 'full_window_cost'
+
+    if has_optimal_time:
+        column_mappings[optimal_time_col] = 'full_window_time'
+
+    # Rename columns
+    summary = summary.rename(columns=column_mappings)
+
+    # Calculate cost increase percentage if optimal cost is available
+    if has_optimal_cost:
+        summary['cost_increase_percentage'] = (
+            (summary[f'window_{window_size}_cost'] - summary['full_window_cost']) /
+            summary['full_window_cost'] * 100
+        )
+
+    # Compute alignment length for each case
+    alignment_length_df = df.groupby('case_id').size().reset_index(name='alignment_length')
+
+    # Merge the alignment length into the summary DataFrame
+    summary = summary.merge(alignment_length_df, on='case_id')
+
+    # Round all numeric columns to 2 decimal places
+    numeric_columns = [col for col in summary.columns
+                       if col not in ['case_id', 'alignment_length']]
+
+    if numeric_columns:  # Only round if there are numeric columns
+        summary[numeric_columns] = summary[numeric_columns].round(2)
+
+    return summary
+
+
+def wcb_perform_conformance_checking(
+    test_df: pd.DataFrame,
+    net: Any,
+    window_lengths_lst: List[int],
+    n_final_markings_lst: List[int],
+    use_heuristics: bool,
+    cost_function: Any,
+    collect_statistics: bool,
+    portion: float,
+    nonsync_density_tolerance: float,
+    use_memo: bool,
+    max_successive_merges: int
+) -> Dict[str, defaultdict]:
+    """
+    Performs window-based conformance checking over a set of traces and parameter variants.
+    Results are collected per-case and per-variant for downstream analysis.
+
+    Parameters
+    ----------
+    test_df : pd.DataFrame
+        DataFrame containing event log traces, indexed by 'case:concept:name'.
+    net : Any
+        Process model (Petri net or compatible object) to check conformance against.
+    window_lengths_lst : List[int]
+        List of window lengths to evaluate.
+    n_final_markings_lst : List[int]
+        List of numbers of final markings to evaluate.
+    use_heuristics : bool
+        Whether to enable heuristic guidance in the conformance algorithm.
+    cost_function : Any
+        Cost function to use in conformance computation.
+    collect_statistics : bool
+        Whether to collect and store extended statistics (alignments, trace length, etc.).
+    portion : float
+        Portion of trace to include in each window for conformance checking.
+    nonsync_density_tolerance : float
+        Non-synchronous move density tolerance parameter.
+    use_memo : bool
+        Whether to use memoization for repeated subproblem solutions.
+    max_successive_merges : int
+        Maximum number of successive window merges allowed.
+
+    Returns
+    -------
+    Dict[str, defaultdict]
+        Nested dictionary of results, indexed by parameter configuration.
+    """
+    results: defaultdict = defaultdict(lambda: defaultdict(list))
+    trace_dict, _ = group_similar_traces(test_df)
+    total_traces = len(trace_dict)
+
+    for window_len in window_lengths_lst:
+        memo = ConformanceMemo(window_length=window_len, n_model_places=len(net.places)) if use_memo else None
+
+        for n_markings in n_final_markings_lst:
+            print(f"Evaluating variant: n_markings={n_markings}, window_len={window_len}")
+
+            for idx, (_, cases) in enumerate(trace_dict.items(), 1):
+                print(f"\rComputing trace {idx}/{total_traces}", end="")
+
+                representative_case = cases[0]
+                trace_df = test_df[test_df['case:concept:name'] == representative_case]
+
+                import time
+                start_time = time.time()
+                dist, full_alignment, nodes_opened = horizon_based_conformance_with_backtrack(
+                    net=net,
+                    trace_df=trace_df,
+                    window_len=window_len,
+                    cost_function=cost_function,
+                    partial_conformance=True,
+                    use_heuristics=use_heuristics,
+                    portion=portion,
+                    nonsync_density_tolerance=nonsync_density_tolerance,
+                    memo=memo,
+                    max_successive_merges=max_successive_merges
+                )
+                computation_time = time.time() - start_time
+                trace_length = len(trace_df)
+
+                for case in cases:
+                    if collect_statistics:
+                        wcb_update_results(
+                            case=case,
+                            results=results,
+                            n_markings=n_markings,
+                            window_len=window_len,
+                            dist=dist,
+                            nodes_opened=nodes_opened,
+                            computation_time=computation_time,
+                            full_alignment=full_alignment,
+                            trace_length=trace_length
+                        )
+                    else:
+                        wcb_update_results_basic(
+                            case=case,
+                            results=results,
+                            n_markings=n_markings,
+                            window_len=window_len,
+                            dist=dist,
+                            nodes_opened=nodes_opened,
+                            computation_time=computation_time
+                        )
+
+            print()  # Newline after progress for this variant
+
+            if window_len is None:
+                break  # Early termination if window length is not specified
+
+        if use_memo and memo is not None:
+            memo.print_stats()
+
+    return results
+
+
+def wcb_update_results(case, results, n_markings, window_len, dist, nodes_opened, computation_time, full_alignment, trace_length):
+    """Update results with detailed statistics for each transition."""
+    key = f'window_{window_len}_markings_{n_markings}'
+
+    # Initialize the window number starting from 1
+    window_number = 1
+
+    # Initialize a counter for sync/trace moves within a window
+    sync_trace_counter = 0
+
+    # Capture detailed statistics for each transition in the alignment
+    steps = []
+    window_numbers = []
+    transition_names = []
+    transition_weights = []
+
+    # Initialize the step counter for each window
+    trace_step_counter = 1
+
+    for transition in full_alignment:
+        # Always increment the step counter for each move and assign it
+        steps.append(trace_step_counter)
+        trace_step_counter += 1
+
+        # Increment sync_trace_counter only for sync and trace moves
+        if transition.move_type in ['trace', 'sync']:
+            sync_trace_counter += 1
+
+        # Assign the current window number to this step
+        window_numbers.append(window_number)
+
+        # Capture transition details
+        transition_names.append(transition.name if hasattr(transition, 'name') else str(transition))
+        transition_weights.append(round(transition.weight, 2) if hasattr(transition, 'weight') else None)
+
+        # Check if we've reached the window length for sync/trace moves
+        if sync_trace_counter == window_len:
+            window_number += 1
+            trace_step_counter = 1  # Reset the step counter for the new window
+            sync_trace_counter = 0  # Reset the sync/trace move counter for the new window
+
+    # Update results dictionary
+    results[key]['case_id'].append(case)
+    results[key]['cost'].append(dist)
+    results[key]['time'].append(computation_time)
+    results[key]['nodes_opened'].append(nodes_opened)
+    results[key]['steps'].append(steps)
+    results[key]['window_number'].append(window_numbers)
+    results[key]['transition_names'].append(transition_names)
+    results[key]['transition_weights'].append(transition_weights)
+
+
+def wcb_update_results_basic(case, results, n_markings, window_len, dist, nodes_opened, computation_time):
+    """Update results with basic statistics only."""
+    key = f'window_{window_len}_markings_{n_markings}'
+    results[key]['case_id'].append(case)
+    results[key]['cost'].append(dist)
+    results[key]['time'].append(computation_time)
+    results[key]['nodes_opened'].append(nodes_opened)
+
+
+def wcb_convert_to_dataframe(data: Dict) -> pd.DataFrame:
+    """
+    Converts a nested dictionary with multiple outer keys into a pandas DataFrame.
+    Rounds the 'cost' and 'time' columns to 5 decimal places and prefixes these columns with the outer key.
+    Retains additional statistics like steps, window numbers, transition names, and transition weights.
+
+    Args:
+        data (dict): A dictionary where the keys are outer keys and the values are dictionaries containing lists.
+
+    Returns:
+        pd.DataFrame: A DataFrame with prefixed columns for each outer key.
+    """
+    all_dfs = []
+    for key, inner_dict in data.items():
+        # Retain the relevant columns
+        filtered_dict = {
+            'case_id': inner_dict.get('case_id'),
+            'cost': inner_dict.get('cost'),
+            'time': inner_dict.get('time'),
+            'nodes_opened': inner_dict.get('nodes_opened'),
+            'steps': inner_dict.get('steps'),
+            'window_number': inner_dict.get('window_number'),
+            'transition_names': inner_dict.get('transition_names'),
+            'transition_weights': inner_dict.get('transition_weights')
+        }
+
+        # Convert the filtered dictionary to a DataFrame
+        df = pd.DataFrame(filtered_dict)
+
+        # Expand lists into separate rows (one row per transition)
+        df = df.explode(['steps', 'window_number', 'transition_names', 'transition_weights']).reset_index(drop=True)
+
+        # Round the 'cost' and 'time' columns to 5 decimal places, if they exist
+        if 'cost' in df.columns:
+            df['cost'] = df['cost'].round(5)
+        if 'time' in df.columns:
+            df['time'] = df['time'].round(5)
+
+        # Prefix columns with the outer key, except for 'case_id' and detailed statistics
+        df = df.rename(columns={
+            'cost': f'{key}_cost',
+            'time': f'{key}_time',
+            'nodes_opened': f'{key}_nodes_opened'
+        })
+
+        # Append the DataFrame to the list
+        all_dfs.append(df)
+
+    # Merge all DataFrames on 'case_id'
+    final_df = pd.concat(all_dfs, axis=1)
+
+    # Remove duplicate 'case_id' columns that might appear due to concatenation
+    final_df = final_df.loc[:, ~final_df.columns.duplicated()]
+
+    return final_df
+
+
+def compare_window_based_baselines(
+    df_name: Union[str, pd.DataFrame] = '',
+    model_path: str = '',
+    n_train_traces: int = None,
+    n_test_traces: int = None,
+    train_cases: List[str] = None,
+    test_cases: List[str] = None,
+    window_lengths_lst: List[int] = None,
+    n_final_markings_lst: List[int] = None,
+    only_return_model: bool = False,
+    window_overlap: int = 0,
+    read_model_from_file: bool = False,
+    non_sync_penalty: int = 1,
+    allow_variant_intersection: bool = True,
+    cost_function: Any = None,
+    use_heuristics: bool = False,
+    max_len: int = None,
+    min_len: int = None,
+    n_traces: int = None,
+    random_seed: int = 304,
+    map_dict: Dict = None,
+    return_model: bool = False,  # no longer used in return selection
+    data_path: str = None,
+    subfolder: str = None,
+    print_dataset_stats: bool = False,
+    unique_train_variants: bool = False,
+    unique_test_variants: bool = False,
+    max_samples_per_activity: Optional[int] = None,
+    train_df: Optional[pd.DataFrame] = None,
+    test_df: Optional[pd.DataFrame] = None,
+    return_test_df: bool = False,
+    portion: float = 0.2,
+    nonsync_density_tolerance: float = 0.1,
+    use_memo: bool = False,
+    max_successive_merges: int = 5
+) -> Union[
+    Tuple[pd.DataFrame, Any],
+    Tuple[pd.DataFrame, Any, pd.DataFrame]
+]:
+    """
+    Compare window-based baselines for process mining conformance checking
+    with enhanced dataset statistics tracking (statistics are always collected).
+    Supports both automatic train-test splitting and direct DataFrame inputs.
+
+    Data Splitting Priority:
+      - If train_df and test_df are provided, they are used directly.
+      - If train_cases or test_cases are provided, they are used for splitting.
+      - Otherwise, random splitting is applied based on n_train_traces and n_test_traces.
+
+    Args:
+        df_name (Union[str, pd.DataFrame]): Input event log file path or DataFrame.
+        model_path (str): Path to process model file when reading from file.
+        n_train_traces (int, optional): Number of traces for training.
+        n_test_traces (int, optional): Number of traces for testing.
+        train_cases (List[str], optional): Specific case IDs for training.
+        test_cases (List[str], optional): Specific case IDs for testing.
+        window_lengths_lst (List[int], optional): List of window lengths to evaluate.
+        n_final_markings_lst (List[int], optional): List of final markings to consider.
+        only_return_model (bool): If True, only returns the model without checking.
+        window_overlap (int): Number of overlapping events between windows.
+        read_model_from_file (bool): Whether to read model from file instead of training.
+        non_sync_penalty (int): Penalty for non-synchronous moves.
+        allow_variant_intersection (bool): Allow same variants in train and test.
+        cost_function (Any): Custom cost function for conformance checking.
+        use_heuristics (bool): Whether to use heuristics in model checking.
+        max_len (int, optional): Maximum trace length to include.
+        min_len (int, optional): Minimum trace length to include.
+        n_traces (int, optional): Total number of traces to use.
+        random_seed (int): Seed for reproducibility.
+        map_dict (Dict): Activity to model element mapping.
+        return_model (bool): (Deprecated) The model is always returned.
+        data_path (str, optional): Base path for data files.
+        subfolder (str, optional): Subfolder within data_path.
+        print_dataset_stats (bool): Whether to attach dataset statistics to the result.
+        unique_train_variants (bool): Ensure unique variants in training.
+        unique_test_variants (bool): Ensure unique variants in testing.
+        max_samples_per_activity (int, optional): Maximum samples per activity.
+        train_df (pd.DataFrame, optional): Pre-split training DataFrame.
+        test_df (pd.DataFrame, optional): Pre-split test DataFrame.
+        return_test_df (bool): Whether to include the test_df in the returned tuple.
+        portion (float): Portion of trace to include in each window.
+        nonsync_density_tolerance (float): Non-sync density tolerance.
+        use_memo (bool): Whether to use memoization.
+        max_successive_merges (int): Maximum successive window merges.
+
+    Returns:
+        Tuple:
+          - Always returns a tuple (res_df, model), where:
+              - res_df is the results DataFrame (with dataset statistics attached if print_dataset_stats=True)
+              - model is the process model used.
+          - If return_test_df is True, returns (res_df, model, test_df).
+
+    Raises:
+        ValueError: For invalid input combinations.
+    """
+
+    # --- Helper Functions ---
+
+    def validate_inputs():
+        if train_df is not None and test_df is None:
+            raise ValueError("If train_df is provided, test_df must also be provided")
+        if test_df is not None and train_df is None:
+            raise ValueError("If test_df is provided, train_df must also be provided")
+        if not df_name and train_df is None and test_df is None:
+            raise ValueError("Either df_name or both train_df and test_df must be provided")
+
+    def load_data() -> pd.DataFrame:
+        nonlocal map_dict  # update the mapping dictionary if not provided
+        if isinstance(df_name, pd.DataFrame):
+            return df_name
+        else:
+            df, new_map = load_and_preprocess_log(
+                df_name,
+                min_len=min_len,
+                max_len=max_len,
+                n_traces=n_traces,
+                random_seed=random_seed,
+                path=data_path,
+                subfolder=subfolder,
+                max_samples_per_activity=max_samples_per_activity,
+                stats=None
+            )
+            if map_dict is None:
+                map_dict = new_map
+            return df
+
+    def split_data(df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        np.random.seed(random_seed)
+        if train_cases is not None or test_cases is not None:
+            # Determine training cases.
+            if train_cases is not None:
+                selected_train = train_cases
+            else:
+                all_cases = df['case:concept:name'].unique()
+                available_cases = list(set(all_cases) - set(test_cases)) if test_cases is not None else all_cases
+                if n_train_traces is not None:
+                    if n_train_traces > len(available_cases):
+                        warnings.warn(
+                            f"Requested {n_train_traces} training traces but only {len(available_cases)} are available. "
+                            "Using all available traces."
+                        )
+                        selected_train = available_cases
+                    else:
+                        selected_train = np.random.choice(available_cases, size=n_train_traces, replace=False)
+                else:
+                    selected_train = available_cases
+            train_df_local = df[df['case:concept:name'].isin(selected_train)].copy()
+
+            # Determine test cases.
+            if test_cases is not None:
+                test_df_local = df[df['case:concept:name'].isin(test_cases)].copy()
+            else:
+                used_train = set(train_df_local['case:concept:name'].unique())
+                available_cases = list(set(df['case:concept:name'].unique()) - used_train)
+                if n_test_traces is not None:
+                    if n_test_traces > len(available_cases):
+                        warnings.warn(
+                            f"Requested {n_test_traces} test traces but only {len(available_cases)} are available. "
+                            "Using all available traces."
+                        )
+                        selected_test = available_cases
+                    else:
+                        selected_test = np.random.choice(available_cases, size=n_test_traces, replace=False)
+                else:
+                    selected_test = available_cases
+                test_df_local = df[df['case:concept:name'].isin(selected_test)].copy()
+            return train_df_local, test_df_local
+        else:
+            result = train_test_log_split_simplified(
+                df,
+                n_train_traces=n_train_traces,
+                n_test_traces=n_test_traces,
+                random_seed=random_seed,
+                allow_variant_intersection=allow_variant_intersection,
+                unique_train_variants=unique_train_variants,
+                unique_test_variants=unique_test_variants
+            )
+            return result['train_df'], result['test_df']
+
+    def compute_statistics(train_df_local: pd.DataFrame, test_df_local: pd.DataFrame) -> Dict:
+        stats_local = {}
+        stats_local['train'] = get_dataset_statistics(train_df_local, "Training")
+        train_lengths = get_case_lengths(train_df_local)
+        stats_local['train'].update({
+            'avg_trace_length': train_lengths['length'].mean(),
+            'median_trace_length': train_lengths['length'].median(),
+            'max_trace_length': train_lengths['length'].max(),
+            'min_trace_length': train_lengths['length'].min()
+        })
+        stats_local['test'] = get_dataset_statistics(test_df_local, "Test")
+        test_lengths = get_case_lengths(test_df_local)
+        stats_local['test'].update({
+            'avg_trace_length': test_lengths['length'].mean(),
+            'median_trace_length': test_lengths['length'].median(),
+            'max_trace_length': test_lengths['length'].max(),
+            'min_trace_length': test_lengths['length'].min()
+        })
+        return stats_local
+
+    def prepare_conformance_model(train_df_local: pd.DataFrame):
+        if read_model_from_file:
+            if not model_path or not map_dict:
+                raise ValueError("Both 'model_path' and 'map_dict' must be provided when reading a model from a file.")
+            from model_utils import generate_model_from_file
+            m = generate_model_from_file(
+                model_path,
+                activity_mapping_dict=map_dict,
+                return_markings=False
+            )
+        else:
+            m = prepare_model(train_df_local, non_sync_penalty)
+        if use_heuristics:
+            m = add_transition_mappings_to_model(m)
+        return m
+
+    # --- Main Flow ---
+
+    # 1. Validate inputs.
+    validate_inputs()
+
+    # 2. Load and split data if direct DataFrame inputs are not provided.
+    if train_df is None or test_df is None:
+        df = load_data()
+        train_df_local, test_df_local = split_data(df)
+    else:
+        train_df_local, test_df_local = train_df, test_df
+
+    # 3. Compute dataset statistics.
+    stats = compute_statistics(train_df_local, test_df_local)
+
+    # 4. Select and set up the cost function.
+    selected_cost_function = select_cost_function(cost_function)
+    np.random.seed(random_seed)
+
+    # 5. Initialize the 'probs' column in test_df.
+    test_df_local['probs'] = [[1.0] for _ in range(len(test_df_local))]
+
+    # 6. Prepare the process model.
+    model = prepare_conformance_model(train_df_local)
+
+    # 7. Run window-based conformance checking (statistics are always collected).
+
+    results = wcb_perform_conformance_checking(
+        test_df_local,
+        model,
+        window_lengths_lst,
+        n_final_markings_lst,
+        use_heuristics,
+        selected_cost_function,
+        True,
+        portion,
+        nonsync_density_tolerance,
+        use_memo,
+        max_successive_merges
+    )
+
+    # 8. Convert results to a DataFrame and attach dataset statistics if requested.
+    res_df = wcb_convert_to_dataframe(results)
+    summary_df = create_window_summary(res_df)
+
+    # 9. Always return (res_df, model) and optionally add test_df.
+    if return_test_df:
+        return summary_df, model, results, test_df_local
+    else:
+        return summary_df, model, results
